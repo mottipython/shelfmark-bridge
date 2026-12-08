@@ -3,6 +3,7 @@ import random
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.parse
 import urllib.request
@@ -76,7 +77,7 @@ class BridgeTest(unittest.TestCase):
         cfg = bridge.Config({'SHELFMARK_URL': self.shelfmark.url, 'SHELFMARK_USER_ID': '7',
                              'INCOMING_DIR': str(self.incoming), 'COMPLETE_DIR': str(self.tmp / 'complete'),
                              'STATE_FILE': str(self.tmp / 'state.json'), 'API_KEY_FILE': str(self.tmp / 'apikey'),
-                             'PUBLIC_URL': 'http://bridge.test'})
+                             'PUBLIC_URL': 'http://bridge.test', 'DOCK_DIR': str(self.tmp / 'dock')})
         self.bridge = bridge.Bridge(cfg, bridge.Store(cfg.state_file), bridge.Shelfmark(cfg))
         self.server = ThreadingHTTPServer(('127.0.0.1', 0), bridge.make_handler(self.bridge))
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -111,6 +112,19 @@ class BridgeTest(unittest.TestCase):
         self.assertIn('name="size" value="5557452"', rss)
         self.assertNotIn('bad id!', rss)
 
+    def test_slow_search_is_cached(self):
+        gate = threading.Event()
+        real = self.bridge.shelfmark.search
+        self.bridge.shelfmark.search = lambda text: (gate.wait(), real(text))[1]
+        old_wait, bridge.SEARCH_WAIT = bridge.SEARCH_WAIT, 0.2
+        try:
+            self.assertNotIn('Project Hail Mary', self.get('/api', t='search', q='slow one').decode())
+            gate.set()
+            time.sleep(0.3)
+            self.assertIn('Project Hail Mary', self.get('/api', t='search', q='slow one').decode())
+        finally:
+            bridge.SEARCH_WAIT = old_wait
+
     def test_wrong_key_refused(self):
         with self.assertRaises(urllib.error.HTTPError) as e:
             self.get('/api', t='caps', apikey='wrong')
@@ -143,10 +157,20 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(hist['status'], 'Completed')
         self.assertTrue((Path(hist['storage']) / 'Project Hail Mary.epub').exists())
         self.assertFalse(book.exists())
+        self.assertEqual(list(self.incoming.iterdir()), [])
 
         self.assertTrue(self.sab(mode='history', name='delete', value=nzo, del_files='1')['status'])
         self.assertFalse(Path(hist['storage']).exists())
         self.assertEqual(self.sab(mode='history')['history']['slots'], [])
+
+    def test_shelfmark_own_download_goes_to_dock(self):
+        book = self.incoming / 'Someone' / 'Other.epub'
+        book.parent.mkdir()
+        book.write_bytes(b'epub')
+        self.shelfmark.status = {'complete': {'zzz': {'download_path': str(book)}}}
+        self.bridge.poll()
+        self.assertTrue((self.tmp / 'dock' / 'Someone' / 'Other.epub').exists())
+        self.assertFalse(book.exists())
 
     def test_file_outside_incoming_fails(self):
         self.grab()

@@ -7,17 +7,19 @@ in BookOrbit's Book Requests next to torrent results, and BookOrbit stays the on
 BookOrbit sees two things on one port (8085):
 
 - **A Newznab indexer.** Searches go to Shelfmark's release search.
-- **A SABnzbd download client.** Grabbing a result queues it in Shelfmark for a dedicated
-  Shelfmark user whose downloads land in `INCOMING_DIR`. When Shelfmark finishes, the bridge
-  moves the file to `COMPLETE_DIR/<job>/` and reports the job as complete, and BookOrbit imports it.
+- **A SABnzbd download client.** Grabbing a result queues it in Shelfmark. Shelfmark's destination
+  is set to `INCOMING_DIR`. When a grab finishes, the bridge moves the file to `COMPLETE_DIR/<job>/`
+  and reports the job as complete, and BookOrbit imports it.
+
+Downloads started in Shelfmark's own page are not BookOrbit's. If `DOCK_DIR` is set, the bridge
+moves those on to it (point it at BookOrbit's Book Dock), so Shelfmark's page keeps working.
 
 The "NZB" BookOrbit downloads is a stub that only carries the Shelfmark release id.
 Standard library Python, no dependencies.
 
 ## Setup
 
-1. In Shelfmark, create a user (for example `bookorbit-bridge`) and set its download
-   destination to the incoming folder. Note its user id.
+1. Set Shelfmark's download destination (`INGEST_DIR`) to the incoming folder.
 2. Put a random API key (16+ characters) in `/config/apikey`:
    `openssl rand -hex 24 > config/apikey`.
 3. Run the container on the same Docker network as Shelfmark and BookOrbit, with the shared
@@ -31,7 +33,7 @@ Standard library Python, no dependencies.
      cap_drop: [ALL]
      environment:
        SHELFMARK_URL: http://shelfmark:8084
-       SHELFMARK_USER_ID: "1"
+       DOCK_DIR: /data/media/books/ebooks
        PUBLIC_URL: http://shelfmark-bridge:8085
        INCOMING_DIR: /data/media/books/bridge-incoming
        COMPLETE_DIR: /data/media/books/bridge-complete
@@ -52,7 +54,8 @@ Standard library Python, no dependencies.
 | Variable | Default | Meaning |
 |---|---|---|
 | `SHELFMARK_URL` | `http://shelfmark:8084` | Shelfmark base URL |
-| `SHELFMARK_USER_ID` | empty | Shelfmark user the downloads are queued for |
+| `SHELFMARK_USER_ID` | empty | Queue downloads for this Shelfmark user (needs Shelfmark login turned on) |
+| `DOCK_DIR` | empty | Where Shelfmark's own downloads are passed on to |
 | `PUBLIC_URL` | `http://shelfmark-bridge:8085` | URL BookOrbit uses to fetch the stub NZBs |
 | `INCOMING_DIR` | `/data/media/books/bridge-incoming` | That user's Shelfmark destination |
 | `COMPLETE_DIR` | `/data/media/books/bridge-complete` | Where finished jobs are handed to BookOrbit |
@@ -63,8 +66,11 @@ Standard library Python, no dependencies.
 ## Limits
 
 - It relies on Shelfmark's and BookOrbit's current HTTP APIs, which neither project calls stable.
-- BookOrbit gives a Newznab search 25 seconds. A cold Shelfmark search behind Cloudflare can take
-  longer, so the first search after a restart can time out. Searching again usually works.
+- BookOrbit gives a Newznab search 25 seconds. A slow Shelfmark search keeps running in the
+  background and is cached for 30 minutes, so the first search can come back empty and the next one
+  gets the results. Turn on BookOrbit's automatic re-search so this happens without you.
+- Results have no seeders, so BookOrbit scores them at most 77 (83 with a preferred format).
+  Set the automatic-grab minimum to 75 or lower if you want them grabbed unattended.
 - Shelfmark keeps its queue in memory. If it restarts mid-download, the job fails after 30 minutes.
 
 ## Tests

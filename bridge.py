@@ -33,7 +33,9 @@ from xml.sax.saxutils import escape, quoteattr
 
 log = logging.getLogger('shelfmark-bridge')
 
-SEARCH_TIMEOUT = 24        # BookOrbit gives a Newznab search 25 s
+SEARCH_TIMEOUT = 120       # one Shelfmark search, which can sit behind a Cloudflare challenge
+SEARCH_WAIT = 20           # BookOrbit gives a Newznab search 25 s; answer before that
+SEARCH_CACHE = 30 * 60     # finished searches are reused this long
 LOST_AFTER = 30 * 60       # a job Shelfmark no longer lists is failed after this
 POLL_SECONDS = 10
 MAX_BODY = 1024 * 1024
@@ -51,6 +53,8 @@ class Config:
         self.shelfmark_user_id = env.get('SHELFMARK_USER_ID', '')
         self.incoming = Path(env.get('INCOMING_DIR', '/data/media/books/bridge-incoming'))
         self.complete = Path(env.get('COMPLETE_DIR', '/data/media/books/bridge-complete'))
+        dock = env.get('DOCK_DIR', '')
+        self.dock = Path(dock) if dock else None
         self.state_file = Path(env.get('STATE_FILE', '/config/state.json'))
         self.api_key = Path(env.get('API_KEY_FILE', '/config/apikey')).read_text().strip()
         self.category = env.get('CATEGORY', 'books')
@@ -68,6 +72,18 @@ def size_bytes(text):
 
 def safe_name(name):
     return re.sub(r'[^A-Za-z0-9._ -]', '_', name).strip(' .')[:200] or 'job'
+
+
+def prune_empty(folder, root):
+    """Remove folder and its parents while they are empty, stopping at root."""
+    root = root.resolve()
+    folder = folder.resolve()
+    while folder != root and inside(folder, root):
+        try:
+            folder.rmdir()
+        except OSError:
+            return
+        folder = folder.parent
 
 
 def inside(path, root):
@@ -137,6 +153,7 @@ class Shelfmark:
 class Bridge:
     def __init__(self, cfg, store, shelfmark):
         self.cfg, self.store, self.shelfmark = cfg, store, shelfmark
+        self.searches, self.search_lock = {}, threading.Lock()
 
     # ---- Newznab side ----
 
@@ -151,7 +168,7 @@ class Bridge:
     def search(self, params):
         text = params.get('q') or ' '.join(filter(None, (params.get('title'), params.get('author'))))
         text = ' '.join(text.split())[:300]
-        releases = self.shelfmark.search(text) if text else []
+        releases = self.lookup(text) if text else []
         now = time.time()
         items = []
         with self.store.lock:
@@ -165,6 +182,38 @@ class Bridge:
         return ('<?xml version="1.0" encoding="UTF-8"?>'
                 '<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">'
                 '<channel><title>Shelfmark bridge</title>' + ''.join(items) + '</channel></rss>')
+
+    def lookup(self, text):
+        """Search Shelfmark, but answer within SEARCH_WAIT.
+
+        A slow search keeps running in the background and is cached, so BookOrbit's next
+        search for the same book (a retry, or its scheduled re-search) gets it at once.
+        """
+        now = time.time()
+        with self.search_lock:
+            for key in [k for k, e in self.searches.items() if e['done'].is_set() and now - e['at'] > SEARCH_CACHE]:
+                del self.searches[key]
+            entry = self.searches.get(text)
+            if entry is None:
+                entry = {'done': threading.Event(), 'releases': [], 'error': None, 'at': now}
+                self.searches[text] = entry
+                threading.Thread(target=self.run_search, args=(text, entry), daemon=True).start()
+        if not entry['done'].wait(SEARCH_WAIT):
+            log.info('search for %r still running; answering empty for now', text)
+            return []
+        if entry['error']:
+            with self.search_lock:
+                self.searches.pop(text, None)
+            raise entry['error']
+        return entry['releases']
+
+    def run_search(self, text, entry):
+        try:
+            entry['releases'] = self.shelfmark.search(text)
+        except (urllib.error.URLError, TimeoutError, ValueError) as e:
+            entry['error'] = e
+        entry['at'] = time.time()
+        entry['done'].set()
 
     def item(self, sid, r):
         extra = r.get('extra') or {}
@@ -272,7 +321,7 @@ class Bridge:
     def poll(self):
         with self.store.lock:
             active = {j['source_id']: j for j in self.store.jobs.values() if j['state'] in ('queued', 'downloading')}
-        if not active:
+        if not active and not self.cfg.dock:
             return
         status = self.shelfmark.status()
         now = time.time()
@@ -283,6 +332,8 @@ class Bridge:
                     if job:
                         job['seen'] = now
                         self.advance(job, state, task)
+                    elif state == 'complete':
+                        self.forward(task.get('download_path'))
             for job in active.values():
                 if job['state'] in ('queued', 'downloading') and now - job['seen'] > LOST_AFTER:
                     job.update(state='failed', error='Shelfmark no longer lists this download')
@@ -307,9 +358,22 @@ class Bridge:
         dest = self.cfg.complete / safe_name(job['name'])
         dest.mkdir(parents=True, exist_ok=True)
         shutil.move(str(src), str(dest / src.name))
+        prune_empty(src.parent, self.cfg.incoming)
         size = sum(f.stat().st_size for f in dest.rglob('*') if f.is_file())
         job.update(state='completed', progress=100, storage=str(dest), bytes=size or job['bytes'])
         log.info('completed %s -> %s', job['source_id'], dest)
+
+
+    def forward(self, download_path):
+        """Pass a download started in Shelfmark itself, not through BookOrbit, on to the dock."""
+        src = Path(download_path or '')
+        if not self.cfg.dock or not download_path or not src.exists() or not inside(src, self.cfg.incoming):
+            return
+        dest = self.cfg.dock / src.resolve().relative_to(self.cfg.incoming.resolve())
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(src), str(dest))
+        prune_empty(src.parent, self.cfg.incoming)
+        log.info('forwarded %s to the dock', dest)
 
 
 def nzb_from_form(body, content_type):
