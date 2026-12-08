@@ -1,5 +1,8 @@
-FROM python:3.13-slim
-RUN useradd --uid 1000 --no-create-home bridge
+FROM python:3.15-slim
+# Security updates for the Debian base; pip is not needed at runtime and carries its own CVEs.
+RUN apt-get update && apt-get upgrade -y && rm -rf /var/lib/apt/lists/* \
+ && python -m pip uninstall -y pip setuptools wheel 2>/dev/null; \
+    useradd --uid 1000 --no-create-home bridge
 COPY bridge.py /app/bridge.py
 USER 1000
 EXPOSE 8085
