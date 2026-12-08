@@ -34,7 +34,7 @@ from xml.sax.saxutils import escape, quoteattr
 log = logging.getLogger('shelfmark-bridge')
 
 SEARCH_TIMEOUT = 120       # one Shelfmark search, which can sit behind a Cloudflare challenge
-SEARCH_WAIT = 20           # BookOrbit gives a Newznab search 25 s; answer before that
+SEARCH_WAIT = 8            # BookOrbit gives an indexer 20 s for all its queries together
 SEARCH_CACHE = 30 * 60     # finished searches are reused this long
 LOST_AFTER = 30 * 60       # a job Shelfmark no longer lists is failed after this
 POLL_SECONDS = 10

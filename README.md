@@ -66,9 +66,10 @@ Standard library Python, no dependencies.
 ## Limits
 
 - It relies on Shelfmark's and BookOrbit's current HTTP APIs, which neither project calls stable.
-- BookOrbit gives a Newznab search 25 seconds. A slow Shelfmark search keeps running in the
-  background and is cached for 30 minutes, so the first search can come back empty and the next one
-  gets the results. Turn on BookOrbit's automatic re-search so this happens without you.
+- BookOrbit gives each indexer 20 seconds for all its queries together, so the bridge answers
+  within 8. A slow Shelfmark search keeps running in the background and is cached for 30 minutes,
+  so the first search can come back empty and the next one gets the results. Turn on BookOrbit's
+  automatic re-search so this happens without you.
 - Results have no seeders, so BookOrbit scores them at most 77 (83 with a preferred format).
   Set the automatic-grab minimum to 75 or lower if you want them grabbed unattended.
 - Shelfmark keeps its queue in memory. If it restarts mid-download, the job fails after 30 minutes.
